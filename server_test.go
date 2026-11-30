@@ -1433,6 +1433,261 @@ func TestResponseWriteSinglePacket(t *testing.T) {
 	}
 }
 
+func TestTCPPipeliningDoesNotHeadOfLineBlock(t *testing.T) {
+	const (
+		slowName = "slow.pipeline.test."
+		fastName = "fast.pipeline.test."
+	)
+
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
+	defer release()
+
+	HandleFunc(slowName, func(w ResponseWriter, req *Msg) {
+		close(slowStarted)
+		<-releaseSlow
+		m := new(Msg)
+		m.SetReply(req)
+		m.Extra = []RR{&TXT{
+			Hdr: RR_Header{Name: req.Question[0].Name, Rrtype: TypeTXT, Class: ClassINET},
+			Txt: []string{"slow"},
+		}}
+		w.WriteMsg(m)
+	})
+	defer HandleRemove(slowName)
+	HandleFunc(fastName, func(w ResponseWriter, req *Msg) {
+		m := new(Msg)
+		m.SetReply(req)
+		m.Extra = []RR{&TXT{
+			Hdr: RR_Header{Name: req.Question[0].Name, Rrtype: TypeTXT, Class: ClassINET},
+			Txt: []string{"fast"},
+		}}
+		w.WriteMsg(m)
+	})
+	defer HandleRemove(fastName)
+
+	srv, addr, _, err := RunLocalTCPServer(":0")
+	if err != nil {
+		t.Fatalf("unable to run test server: %v", err)
+	}
+	defer srv.Shutdown()
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("unable to dial test server: %v", err)
+	}
+	defer raw.Close()
+	conn := &Conn{Conn: raw}
+
+	slow := new(Msg)
+	slow.Id = 1
+	slow.SetQuestion(slowName, TypeTXT)
+	fast := new(Msg)
+	fast.Id = 2
+	fast.SetQuestion(fastName, TypeTXT)
+	if err := conn.WriteMsg(slow); err != nil {
+		t.Fatalf("unable to write slow query: %v", err)
+	}
+	if err := conn.WriteMsg(fast); err != nil {
+		t.Fatalf("unable to write fast query: %v", err)
+	}
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow handler did not start")
+	}
+
+	raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := conn.ReadMsg()
+	if err != nil {
+		t.Fatalf("fast query was blocked by slow query: %v", err)
+	}
+	if resp.Id != fast.Id {
+		t.Fatalf("unexpected response ID: got %d, want %d", resp.Id, fast.Id)
+	}
+	if len(resp.Extra) != 1 || resp.Extra[0].(*TXT).Txt[0] != "fast" {
+		t.Fatalf("unexpected fast response: %v", resp.Extra)
+	}
+
+	release()
+	raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err = conn.ReadMsg()
+	if err != nil {
+		t.Fatalf("unable to read slow response: %v", err)
+	}
+	if resp.Id != slow.Id {
+		t.Fatalf("unexpected response ID: got %d, want %d", resp.Id, slow.Id)
+	}
+	if len(resp.Extra) != 1 || resp.Extra[0].(*TXT).Txt[0] != "slow" {
+		t.Fatalf("unexpected slow response: %v", resp.Extra)
+	}
+}
+
+func TestTCPConcurrentQueryLimitRefusesExcess(t *testing.T) {
+	const qname = "limit.pipeline.test."
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	var (
+		active    int32
+		maxActive int32
+		handled   int32
+	)
+	HandleFunc(qname, func(w ResponseWriter, req *Msg) {
+		atomic.AddInt32(&handled, 1)
+		current := atomic.AddInt32(&active, 1)
+		defer atomic.AddInt32(&active, -1)
+		for {
+			max := atomic.LoadInt32(&maxActive)
+			if current <= max || atomic.CompareAndSwapInt32(&maxActive, max, current) {
+				break
+			}
+		}
+
+		<-release
+		m := new(Msg)
+		m.SetReply(req)
+		w.WriteMsg(m)
+	})
+	defer HandleRemove(qname)
+
+	srv, addr, _, err := RunLocalTCPServer(":0", func(srv *Server) {
+		srv.MaxTCPConcurrentQueries = 2
+	})
+	if err != nil {
+		t.Fatalf("unable to run test server: %v", err)
+	}
+	defer srv.Shutdown()
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("unable to dial test server: %v", err)
+	}
+	defer raw.Close()
+	conn := &Conn{Conn: raw}
+
+	for id := uint16(1); id <= 3; id++ {
+		m := new(Msg)
+		m.SetQuestion(qname, TypeTXT)
+		m.Id = id
+		if err := conn.WriteMsg(m); err != nil {
+			t.Fatalf("unable to write query %d: %v", id, err)
+		}
+	}
+
+	raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := conn.ReadMsg()
+	if err != nil {
+		t.Fatalf("unable to read refused response: %v", err)
+	}
+	if resp.Id != 3 {
+		t.Fatalf("unexpected response ID: got %d, want 3", resp.Id)
+	}
+	if resp.Rcode != RcodeRefused {
+		t.Fatalf("unexpected response code: got %d, want %d", resp.Rcode, RcodeRefused)
+	}
+
+	releaseAll()
+	got := map[uint16]bool{}
+	for i := 0; i < 2; i++ {
+		raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := conn.ReadMsg()
+		if err != nil {
+			t.Fatalf("unable to read response: %v", err)
+		}
+		if resp.Rcode != RcodeSuccess {
+			t.Fatalf("unexpected response code for query %d: %d", resp.Id, resp.Rcode)
+		}
+		got[resp.Id] = true
+	}
+	if !got[1] || !got[2] {
+		t.Fatalf("missing responses: %v", got)
+	}
+	if gotHandled := atomic.LoadInt32(&handled); gotHandled != 2 {
+		t.Fatalf("handler invoked %d times, want 2", gotHandled)
+	}
+	if gotMax := atomic.LoadInt32(&maxActive); gotMax > 2 {
+		t.Fatalf("max concurrent handlers = %d, want <= 2", gotMax)
+	}
+}
+
+func TestTCPClosePreventsInFlightWrites(t *testing.T) {
+	const (
+		slowName  = "slow-close.pipeline.test."
+		closeName = "close.pipeline.test."
+	)
+
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	closeDone := make(chan struct{})
+	writeErr := make(chan error, 1)
+	HandleFunc(slowName, func(w ResponseWriter, req *Msg) {
+		close(slowStarted)
+		<-releaseSlow
+		m := new(Msg)
+		m.SetReply(req)
+		writeErr <- w.WriteMsg(m)
+	})
+	defer HandleRemove(slowName)
+	HandleFunc(closeName, func(w ResponseWriter, req *Msg) {
+		w.Close()
+		close(closeDone)
+	})
+	defer HandleRemove(closeName)
+
+	srv, addr, _, err := RunLocalTCPServer(":0")
+	if err != nil {
+		t.Fatalf("unable to run test server: %v", err)
+	}
+	defer srv.Shutdown()
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("unable to dial test server: %v", err)
+	}
+	defer raw.Close()
+	conn := &Conn{Conn: raw}
+
+	slow := new(Msg)
+	slow.Id = 1
+	slow.SetQuestion(slowName, TypeTXT)
+	if err := conn.WriteMsg(slow); err != nil {
+		t.Fatalf("unable to write slow query: %v", err)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow handler did not start")
+	}
+
+	closeQuery := new(Msg)
+	closeQuery.Id = 2
+	closeQuery.SetQuestion(closeName, TypeTXT)
+	if err := conn.WriteMsg(closeQuery); err != nil {
+		t.Fatalf("unable to write close query: %v", err)
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close handler did not run")
+	}
+
+	close(releaseSlow)
+	select {
+	case err := <-writeErr:
+		if err == nil || !strings.Contains(err.Error(), "WriteMsg called after Close") {
+			t.Fatalf("unexpected write error after close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight handler did not finish")
+	}
+}
+
 type ExampleFrameLengthWriter struct {
 	Writer
 }

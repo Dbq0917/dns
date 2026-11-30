@@ -11,11 +11,16 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Default maximum number of TCP queries before we close the socket.
 const maxTCPQueries = 128
+
+// Default maximum number of TCP queries handled concurrently on a single
+// connection.
+const maxTCPConcurrentQueries = 128
 
 // aLongTimeAgo is a non-zero time, far in the past, used for
 // immediate cancellation of network operations.
@@ -65,9 +70,19 @@ type ConnectionStater interface {
 	ConnectionState() *tls.ConnectionState
 }
 
+// tcpConnState is shared by all responses written to a single TCP connection.
+type tcpConnState struct {
+	closed   atomic.Bool
+	hijacked atomic.Bool
+
+	writeMu  sync.Mutex
+	writerMu sync.Mutex
+}
+
 type response struct {
-	closed         bool // connection has been closed
-	hijacked       bool // connection has been hijacked by handler
+	closed         bool // connection has been closed; used when tcpState is nil
+	hijacked       bool // connection has been hijacked by handler; used when tcpState is nil
+	tcpState       *tcpConnState
 	tsigTimersOnly bool
 	tsigStatus     error
 	tsigRequestMAC string
@@ -234,6 +249,10 @@ type Server struct {
 	DecorateWriter DecorateWriter
 	// Maximum number of TCP queries before we close the socket. Default is maxTCPQueries (unlimited if -1).
 	MaxTCPQueries int
+	// Maximum number of TCP queries being handled concurrently on a single connection.
+	// Additional queries are answered with REFUSED. Default is maxTCPConcurrentQueries
+	// (unlimited if -1).
+	MaxTCPConcurrentQueries int
 	// Whether to set the SO_REUSEPORT socket option, allowing multiple listeners to be bound to a single address.
 	// It is only supported on certain GOOSes and when using ListenAndServe.
 	ReusePort bool
@@ -559,7 +578,7 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 
 // Serve a new TCP connection.
 func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
-	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw}
+	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw, tcpState: new(tcpConnState)}
 	if srv.DecorateWriter != nil {
 		w.writer = srv.DecorateWriter(w)
 	} else {
@@ -583,17 +602,48 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 		limit = maxTCPQueries
 	}
 
+	concurrentLimit := srv.MaxTCPConcurrentQueries
+	if concurrentLimit == 0 {
+		concurrentLimit = maxTCPConcurrentQueries
+	}
+	var sem chan struct{}
+	if concurrentLimit > 0 {
+		sem = make(chan struct{}, concurrentLimit)
+	}
+
+	var queries sync.WaitGroup
 	for q := 0; (q < limit || limit == -1) && srv.isStarted(); q++ {
 		m, err := reader.ReadTCP(w.tcp, timeout)
 		if err != nil {
 			// TODO(tmthrgd): handle error
 			break
 		}
-		srv.serveDNS(m, w)
-		if w.closed {
+
+		queryW := *w
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				queries.Add(1)
+				go func(m []byte, w *response) {
+					defer queries.Done()
+					defer func() { <-sem }()
+					srv.serveDNS(m, w)
+				}(m, &queryW)
+			default:
+				srv.refuseTCP(m, &queryW)
+			}
+		} else {
+			queries.Add(1)
+			go func(m []byte, w *response) {
+				defer queries.Done()
+				srv.serveDNS(m, w)
+			}(m, &queryW)
+		}
+
+		if w.isClosed() {
 			break // Close() was called
 		}
-		if w.hijacked {
+		if w.isHijacked() {
 			break // client will call Close() themselves
 		}
 		// The first read uses the read timeout, the rest use the
@@ -601,7 +651,10 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 		timeout = idleTimeout
 	}
 
-	if !w.hijacked {
+	// Let handlers that are already running finish before closing the
+	// connection, so their complete responses can still be written.
+	queries.Wait()
+	if !w.isHijacked() {
 		w.Close()
 	}
 
@@ -610,6 +663,30 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 	srv.lock.Unlock()
 
 	wg.Done()
+}
+
+// refuseTCP responds to a query that exceeds the connection's concurrency
+// limit without invoking the handler.
+func (srv *Server) refuseTCP(m []byte, w *response) {
+	dh, off, err := unpackMsgHdr(m, 0)
+	if err != nil {
+		srv.MsgInvalidFunc(m, err)
+		return
+	}
+	if srv.MsgAcceptFunc(dh) != MsgAccept {
+		return
+	}
+
+	req := new(Msg)
+	req.setHdr(dh)
+	if err := req.unpack(dh, m, off); err != nil {
+		srv.MsgInvalidFunc(m, err)
+		return
+	}
+
+	resp := new(Msg)
+	resp.SetRcode(req, RcodeRefused)
+	w.WriteMsg(resp)
 }
 
 // Serve a new UDP request.
@@ -743,9 +820,23 @@ func (srv *Server) readPacketConn(conn net.PacketConn, timeout time.Duration) ([
 	return m, addr, nil
 }
 
+func (w *response) isClosed() bool {
+	if w.tcpState != nil {
+		return w.tcpState.closed.Load()
+	}
+	return w.closed
+}
+
+func (w *response) isHijacked() bool {
+	if w.tcpState != nil {
+		return w.tcpState.hijacked.Load()
+	}
+	return w.hijacked
+}
+
 // WriteMsg implements the ResponseWriter.WriteMsg method.
 func (w *response) WriteMsg(m *Msg) (err error) {
-	if w.closed {
+	if w.isClosed() {
 		return &Error{err: "WriteMsg called after Close"}
 	}
 
@@ -756,7 +847,7 @@ func (w *response) WriteMsg(m *Msg) (err error) {
 			if err != nil {
 				return err
 			}
-			_, err = w.writer.Write(data)
+			_, err = w.writeRaw(data)
 			return err
 		}
 	}
@@ -764,13 +855,23 @@ func (w *response) WriteMsg(m *Msg) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = w.writer.Write(data)
+	_, err = w.writeRaw(data)
 	return err
+}
+
+// writeRaw serializes calls into the decorated writer. The writer is shared by
+// all queries on a TCP connection, and it may contain mutable state.
+func (w *response) writeRaw(data []byte) (int, error) {
+	if w.tcpState != nil {
+		w.tcpState.writerMu.Lock()
+		defer w.tcpState.writerMu.Unlock()
+	}
+	return w.writer.Write(data)
 }
 
 // Write implements the ResponseWriter.Write method.
 func (w *response) Write(m []byte) (int, error) {
-	if w.closed {
+	if w.isClosed() {
 		return 0, &Error{err: "Write called after Close"}
 	}
 
@@ -788,10 +889,36 @@ func (w *response) Write(m []byte) (int, error) {
 		msg := make([]byte, 2+len(m))
 		binary.BigEndian.PutUint16(msg, uint16(len(m)))
 		copy(msg[2:], m)
-		return w.tcp.Write(msg)
+		return w.writeTCP(msg)
 	default:
 		panic("dns: internal error: udp and tcp both nil")
 	}
+}
+
+// writeTCP writes one complete DNS-over-TCP frame. Frames from concurrent
+// handlers must never be interleaved on the wire.
+func (w *response) writeTCP(msg []byte) (int, error) {
+	if w.tcpState == nil {
+		return w.tcp.Write(msg)
+	}
+
+	w.tcpState.writeMu.Lock()
+	defer w.tcpState.writeMu.Unlock()
+	if w.tcpState.closed.Load() {
+		return 0, &Error{err: "Write called after Close"}
+	}
+
+	n, err := w.tcp.Write(msg)
+	if err == nil && n != len(msg) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		// A partial frame cannot be recovered from. Prevent subsequent
+		// responses from being appended to corrupted stream data.
+		w.tcpState.closed.Store(true)
+		w.tcp.Close()
+	}
+	return n, err
 }
 
 // LocalAddr implements the ResponseWriter.LocalAddr method.
@@ -827,14 +954,26 @@ func (w *response) TsigStatus() error { return w.tsigStatus }
 func (w *response) TsigTimersOnly(b bool) { w.tsigTimersOnly = b }
 
 // Hijack implements the ResponseWriter.Hijack method.
-func (w *response) Hijack() { w.hijacked = true }
+func (w *response) Hijack() {
+	if w.tcpState != nil {
+		w.tcpState.hijacked.Store(true)
+		return
+	}
+	w.hijacked = true
+}
 
 // Close implements the ResponseWriter.Close method
 func (w *response) Close() error {
-	if w.closed {
-		return &Error{err: "connection already closed"}
+	if w.tcpState != nil {
+		if !w.tcpState.closed.CompareAndSwap(false, true) {
+			return &Error{err: "connection already closed"}
+		}
+	} else {
+		if w.closed {
+			return &Error{err: "connection already closed"}
+		}
+		w.closed = true
 	}
-	w.closed = true
 
 	switch {
 	case w.udp != nil:
